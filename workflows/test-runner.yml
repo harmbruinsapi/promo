@@ -1,0 +1,37 @@
+name: 🧪 Test Self-Hosted Runner
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/test-runner.yml'
+
+jobs:
+  test-runner:
+    name: Test Runner
+    runs-on: [self-hosted, prod, docker]
+    
+    steps:
+      - name: 🎉 Runner works!
+        run: |
+          echo "✅ Runner is working!"
+          echo "Hostname: $(hostname)"
+          echo "User: $(whoami)"
+          echo "OS: $(uname -a)"
+          
+      - name: 🐳 Test Docker
+        run: |
+          docker --version
+          docker run hello-world
+          
+      - name: 📊 System Info
+        run: |
+          echo "=== CPU ==="
+          lscpu | grep "Model name"
+          echo ""
+          echo "=== Memory ==="
+          free -h
+          echo ""
+          echo "=== Disk ==="
+          df -h /

@@ -1,0 +1,338 @@
+name: Update Customer Mini-Websites
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'backend/deployed-apps/mini-websites/**'
+      - '.github/workflows/update-miniwebsites.yml'
+  workflow_dispatch:
+    inputs:
+      customer_subdomain:
+        description: 'Customer subdomain to update (leave empty for all)'
+        required: false
+        type: string
+      website_number:
+        description: 'Mini-website number (1, 2, or 3 - leave empty for all)'
+        required: false
+        type: choice
+        options:
+          - ''
+          - '1'
+          - '2'
+          - '3'
+      force_update:
+        description: 'Force update even if no changes detected'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  #####################################################################
+  # Detect Changed Mini-Websites
+  #####################################################################
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      changed_websites: ${{ steps.changes.outputs.websites }}
+      has_changes: ${{ steps.changes.outputs.has_changes }}
+    
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      
+      - name: 🔍 Detect changed mini-websites
+        id: changes
+        run: |
+          if [ "${{ github.event.inputs.force_update }}" == "true" ]; then
+            echo "Force update requested - marking all websites"
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+            echo "websites={\"include\":[{\"site\":\"all\"}]}" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          # Get changed files
+          CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD)
+          
+          # Filter for mini-website changes
+          MINI_WEBSITE_CHANGES=$(echo "$CHANGED_FILES" | grep "backend/deployed-apps/mini-websites/" || true)
+          
+          if [ -z "$MINI_WEBSITE_CHANGES" ]; then
+            echo "No mini-website changes detected"
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          echo "has_changes=true" >> $GITHUB_OUTPUT
+          echo "Changed files:"
+          echo "$MINI_WEBSITE_CHANGES"
+          
+          # Parse which websites changed
+          WEBSITES=$(echo "$MINI_WEBSITE_CHANGES" | grep -oP 'mini-website-\d+' | sort -u | jq -R -s -c 'split("\n")[:-1] | map({site: .})')
+          echo "websites={\"include\":$WEBSITES}" >> $GITHUB_OUTPUT
+
+  #####################################################################
+  # Update Development Mini-Websites
+  #####################################################################
+  update-development:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.has_changes == 'true'
+    runs-on: [self-hosted, dev, docker]
+    environment:
+      name: development
+    
+    strategy:
+      matrix: ${{ fromJson(needs.detect-changes.outputs.changed_websites) }}
+      fail-fast: false
+    
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+      
+      - name: 🔍 Get customer list
+        id: customers
+        run: |
+          # Get list of customers from registry
+          if [ -f "/opt/synergy-customers/registry.json" ]; then
+            CUSTOMERS=$(jq -r '.customers[].subdomain' /opt/synergy-customers/registry.json)
+          else
+            echo "No customers found in registry"
+            exit 0
+          fi
+          
+          # Filter by input if provided
+          if [ -n "${{ github.event.inputs.customer_subdomain }}" ]; then
+            CUSTOMERS=$(echo "$CUSTOMERS" | grep "^${{ github.event.inputs.customer_subdomain }}$")
+          fi
+          
+          echo "customers<<EOF" >> $GITHUB_OUTPUT
+          echo "$CUSTOMERS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+      
+      - name: 🔄 Update mini-websites for each customer
+        run: |
+          WEBSITE="${{ matrix.site }}"
+          WEBSITE_NUM="${{ github.event.inputs.website_number }}"
+          
+          # Determine which websites to update
+          if [ "$WEBSITE" == "all" ]; then
+            SITES_TO_UPDATE="mini-website-1 mini-website-2 mini-website-3"
+          elif [ -n "$WEBSITE_NUM" ]; then
+            SITES_TO_UPDATE="mini-website-$WEBSITE_NUM"
+          else
+            SITES_TO_UPDATE="$WEBSITE"
+          fi
+          
+          echo "Updating sites: $SITES_TO_UPDATE"
+          
+          for CUSTOMER in ${{ steps.customers.outputs.customers }}; do
+            echo ""
+            echo "📦 Updating mini-websites for customer: $CUSTOMER"
+            
+            CUSTOMER_DIR="/opt/synergy-customers/$CUSTOMER"
+            
+            if [ ! -d "$CUSTOMER_DIR" ]; then
+              echo "⚠️  Customer directory not found: $CUSTOMER_DIR"
+              continue
+            fi
+            
+            for SITE in $SITES_TO_UPDATE; do
+              echo "  📄 Updating $SITE..."
+              
+              SOURCE_DIR="${GITHUB_WORKSPACE}/backend/deployed-apps/mini-websites/$SITE"
+              TARGET_DIR="$CUSTOMER_DIR/volumes/$SITE"
+              
+              if [ ! -d "$SOURCE_DIR" ]; then
+                echo "  ⚠️  Source directory not found: $SOURCE_DIR"
+                continue
+              fi
+              
+              # Create target directory if it doesn't exist
+              mkdir -p "$TARGET_DIR"
+              
+              # Sync files (preserve permissions, update only changed files)
+              rsync -av --delete "$SOURCE_DIR/" "$TARGET_DIR/"
+              
+              echo "  ✅ $SITE updated for $CUSTOMER"
+            done
+          done
+      
+      - name: 🔄 Restart affected containers
+        run: |
+          WEBSITE_NUM="${{ github.event.inputs.website_number }}"
+          
+          for CUSTOMER in ${{ steps.customers.outputs.customers }}; do
+            echo "🔄 Restarting backend for customer: $CUSTOMER"
+            
+            # Restart backend to pick up new mini-website files
+            CONTAINER_NAME="${CUSTOMER}_backend"
+            
+            if docker ps -a --format '{{.Names}}' | grep -q "^${CONTAINER_NAME}$"; then
+              docker restart "$CONTAINER_NAME"
+              echo "✅ Restarted $CONTAINER_NAME"
+            else
+              echo "⚠️  Container not found: $CONTAINER_NAME"
+            fi
+          done
+      
+      - name: 📊 Summary
+        run: |
+          echo "✅ Mini-website update complete for development environment"
+          echo ""
+          echo "Updated websites: ${{ matrix.site }}"
+          echo "Customers processed: $(echo '${{ steps.customers.outputs.customers }}' | wc -l)"
+
+  #####################################################################
+  # Update Production Mini-Websites (Approval Required)
+  #####################################################################
+  update-production:
+    needs: [detect-changes, update-development]
+    if: needs.detect-changes.outputs.has_changes == 'true'
+    runs-on: [self-hosted, prod, docker]
+    environment:
+      name: production
+      url: https://synergytechhub.com
+    
+    strategy:
+      matrix: ${{ fromJson(needs.detect-changes.outputs.changed_websites) }}
+      fail-fast: false
+    
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+      
+      - name: 🔍 Get customer list
+        id: customers
+        run: |
+          # Get list of customers from registry
+          if [ -f "/opt/synergy-customers/registry.json" ]; then
+            CUSTOMERS=$(jq -r '.customers[].subdomain' /opt/synergy-customers/registry.json)
+          else
+            echo "No customers found in registry"
+            exit 0
+          fi
+          
+          # Filter by input if provided
+          if [ -n "${{ github.event.inputs.customer_subdomain }}" ]; then
+            CUSTOMERS=$(echo "$CUSTOMERS" | grep "^${{ github.event.inputs.customer_subdomain }}$")
+          fi
+          
+          echo "customers<<EOF" >> $GITHUB_OUTPUT
+          echo "$CUSTOMERS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+      
+      - name: 🔄 Update mini-websites for each customer
+        run: |
+          WEBSITE="${{ matrix.site }}"
+          WEBSITE_NUM="${{ github.event.inputs.website_number }}"
+          
+          # Determine which websites to update
+          if [ "$WEBSITE" == "all" ]; then
+            SITES_TO_UPDATE="mini-website-1 mini-website-2 mini-website-3"
+          elif [ -n "$WEBSITE_NUM" ]; then
+            SITES_TO_UPDATE="mini-website-$WEBSITE_NUM"
+          else
+            SITES_TO_UPDATE="$WEBSITE"
+          fi
+          
+          echo "Updating sites: $SITES_TO_UPDATE"
+          
+          for CUSTOMER in ${{ steps.customers.outputs.customers }}; do
+            echo ""
+            echo "📦 Updating mini-websites for customer: $CUSTOMER"
+            
+            CUSTOMER_DIR="/opt/synergy-customers/$CUSTOMER"
+            
+            if [ ! -d "$CUSTOMER_DIR" ]; then
+              echo "⚠️  Customer directory not found: $CUSTOMER_DIR"
+              continue
+            fi
+            
+            for SITE in $SITES_TO_UPDATE; do
+              echo "  📄 Updating $SITE..."
+              
+              SOURCE_DIR="${GITHUB_WORKSPACE}/backend/deployed-apps/mini-websites/$SITE"
+              TARGET_DIR="$CUSTOMER_DIR/volumes/$SITE"
+              
+              if [ ! -d "$SOURCE_DIR" ]; then
+                echo "  ⚠️  Source directory not found: $SOURCE_DIR"
+                continue
+              fi
+              
+              # Backup current version
+              if [ -d "$TARGET_DIR" ]; then
+                BACKUP_DIR="$CUSTOMER_DIR/backups/$SITE-$(date +%Y%m%d-%H%M%S)"
+                mkdir -p "$BACKUP_DIR"
+                cp -r "$TARGET_DIR" "$BACKUP_DIR"
+                echo "  💾 Backup created: $BACKUP_DIR"
+              fi
+              
+              # Create target directory if it doesn't exist
+              mkdir -p "$TARGET_DIR"
+              
+              # Sync files (preserve permissions, update only changed files)
+              rsync -av --delete "$SOURCE_DIR/" "$TARGET_DIR/"
+              
+              echo "  ✅ $SITE updated for $CUSTOMER"
+            done
+          done
+      
+      - name: 🔄 Restart affected containers
+        run: |
+          WEBSITE_NUM="${{ github.event.inputs.website_number }}"
+          
+          for CUSTOMER in ${{ steps.customers.outputs.customers }}; do
+            echo "🔄 Restarting backend for customer: $CUSTOMER"
+            
+            # Restart backend to pick up new mini-website files
+            CONTAINER_NAME="${CUSTOMER}_backend"
+            
+            if docker ps -a --format '{{.Names}}' | grep -q "^${CONTAINER_NAME}$"; then
+              docker restart "$CONTAINER_NAME"
+              echo "✅ Restarted $CONTAINER_NAME"
+              
+              # Wait for health check
+              sleep 10
+              
+              if docker ps --filter "name=$CONTAINER_NAME" --filter "health=healthy" | grep -q "$CONTAINER_NAME"; then
+                echo "✅ Container is healthy"
+              else
+                echo "⚠️  Warning: Container may not be healthy yet"
+              fi
+            else
+              echo "⚠️  Container not found: $CONTAINER_NAME"
+            fi
+          done
+      
+      - name: 📊 Summary
+        run: |
+          echo "✅ Mini-website update complete for production environment"
+          echo ""
+          echo "Updated websites: ${{ matrix.site }}"
+          echo "Customers processed: $(echo '${{ steps.customers.outputs.customers }}' | wc -l)"
+          echo ""
+          echo "⚠️  Backups created in /opt/synergy-customers/*/backups/"
+
+  #####################################################################
+  # Notification
+  #####################################################################
+  notify:
+    needs: [detect-changes, update-production]
+    if: always() && needs.detect-changes.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: 📧 Send notification
+        run: |
+          STATUS="${{ needs.update-production.result }}"
+          
+          if [ "$STATUS" == "success" ]; then
+            echo "✅ Mini-website updates deployed successfully"
+          else
+            echo "❌ Mini-website updates failed or were cancelled"
+          fi
+          
+          # Add notification logic here (email, Slack, etc.)
+          echo "Notification: Mini-website update $STATUS"

@@ -1,0 +1,33 @@
+{
+  "name": "synergytechhub-provisioning-api",
+  "version": "1.0.0",
+  "description": "Lightweight API service for SynergyTechHub customer provisioning and Docker container monitoring",
+  "main": "provisioning-api-service.js",
+  "scripts": {
+    "start": "node provisioning-api-service.js",
+    "dev": "nodemon provisioning-api-service.js",
+    "pm2:start": "pm2 start provisioning-api-service.js --name provisioning-api",
+    "pm2:stop": "pm2 stop provisioning-api",
+    "pm2:restart": "pm2 restart provisioning-api",
+    "pm2:logs": "pm2 logs provisioning-api",
+    "pm2:status": "pm2 status provisioning-api"
+  },
+  "keywords": [
+    "provisioning",
+    "docker",
+    "multi-tenant",
+    "api"
+  ],
+  "author": "SynergyTechHub",
+  "license": "MIT",
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.18.2"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}

@@ -1,0 +1,3 @@
+flowchart TD
+  UI["promo-frontend"] --> AUTH["Public or authenticated promo routes"]
+  AUTH --> NOTE["No per-document ACL in promo-frontend; relies on backend auth for protected promo admin actions"]

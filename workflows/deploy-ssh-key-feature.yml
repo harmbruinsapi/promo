@@ -1,0 +1,39 @@
+name: 🔑 Deploy SSH Key Generator Feature
+
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: 🚀 Deploy Provisioning Service & Promotion Website
+    runs-on: [self-hosted, prod, docker]
+    
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+      
+      - name: 🔨 Build provisioning-service
+        run: |
+          cd provisioning-service
+          docker build -t project-provisioning-service:latest .
+      
+      - name: 🔨 Build promotion-website
+        run: |
+          cd promotion-website
+          docker build -t project-promotion-website:latest \
+            --build-arg NEXT_PUBLIC_PROVISIONING_API_URL=https://app.synergytechhub.com/provisioning .
+      
+      - name: 🔄 Restart services
+        run: |
+          docker-compose stop provisioning-service promotion-website
+          docker-compose up -d provisioning-service promotion-website
+      
+      - name: ✅ Verify deployment
+        run: |
+          echo "Waiting for services to start..."
+          sleep 10
+          echo "Checking provisioning service health..."
+          curl -f http://localhost:3500/api/health || exit 1
+          echo "Checking promotion website..."
+          curl -f http://localhost:3200 || exit 1
+          echo "✅ All services are healthy!"
